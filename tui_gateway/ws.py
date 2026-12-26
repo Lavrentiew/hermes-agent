@@ -20,6 +20,7 @@ from typing import Any, Callable
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import INPUT_METHODS, ClientPresence, receipt_time as presence_receipt_time
+from hermes_cli.commands import resolve_command
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
 from tui_gateway.transport import FanoutBatch, accepts_encoded, serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
@@ -133,6 +134,8 @@ _WS_OWNER_READ_METHODS = frozenset({
 #   * a request listed here depends on no chat and no other frame depends on it, so it holds only the
 #     requests of its own topic (two of them still answer in arrival order);
 #   * an opening (New chat, open by title) holds nothing: nobody can name the chat before its reply;
+#   * a request that creates a chat from the profile's defaults (``_WS_CHAT_CREATES``) also waits for every
+#     settings change sent before it (``_changes_settings``), whichever chat that change names;
 #   * every other frame that names no chat (``client.hello``, ``reload.env``, a setting) may change what
 #     any later frame does: it runs alone and everything after it waits, as every frame once did.
 # Handlers of different chats already run at once across sockets (Desktop, Ink, a phone on one owner);
@@ -141,6 +144,11 @@ _WS_TOPIC_LANES = {"setup.status": "setup.status", "setup.runtime_check": "setup
                    "session.list": "session.list", "profiles.list": "profiles.list", "plugins.list": "plugins.list",
                    "reload.mcp": "reload.mcp",  # naming no chat: only the profile's servers, no chat's tools
                    "inbox.list": "inbox", "inbox.read": "inbox"}  # a list never shows an earlier read as unread
+# ``onboarding.start`` names no chat, so it runs alone unless a settings change it must wait for is unfinished.
+_WS_CHAT_CREATES = frozenset({"session.create", "onboarding.start"})
+# The commands clients send as ``slash.exec`` that save a default a new chat starts with (Desktop's
+# ``/personality`` and ``/fast``, Ink's ``/model --runtime``, the terminal chat's ``/reasoning``).
+_WS_DEFAULT_COMMANDS = frozenset({"model", "reasoning", "fast", "personality"})
 # How long a request that got a lane of its own still holds the frames after it. A quick request finishes
 # within it, so quick requests keep running one at a time in arrival order; only a slow one is passed.
 # Without it a burst runs all at once: 12 chats reopened together made the first one (the chat on
@@ -207,6 +215,18 @@ def _starts_compress(req: Any) -> bool:
     """A manual compress: the one mutation that waits for a model (its summary takes minutes)."""
     params = req.get("params") if isinstance(req, dict) and req.get("method") == "session.mutate" else None
     return isinstance(params, dict) and params.get("operation") == "compress"
+
+
+def _changes_settings(req: Any) -> bool:
+    """May this frame save a default that a chat created after it starts with? Decided by method, never by
+    flags: ``persist_switch_by_default`` saves a model switch that carries none."""
+    method, params = req.get("method"), req.get("params")
+    if method in ("config.set", "onboarding.start"):  # onboarding claims the trial model as the default
+        return True
+    command = params.get("command") if method == "slash.exec" and isinstance(params, dict) else None
+    words = command.strip().lstrip("/").split(None, 1) if isinstance(command, str) else []
+    definition = resolve_command(words[0]) if len(words) == 2 else None  # without an argument it only reads
+    return definition is not None and definition.name in _WS_DEFAULT_COMMANDS
 
 
 # Per-token streaming frames (STREAMING_EVENT_TYPES) are coalesced: buffered and flushed as a batch on
@@ -634,6 +654,11 @@ class _WSDispatchLanes:
         # Request lanes by ``_lane_key``: the running frame first, then what must wait for it. They share
         # the held lanes' bound and teardown (``held_room``, ``held_lanes``).
         self.lanes: dict[tuple, collections.deque] = {}
+        # By id(req): the settings changes still in a lane (each future ends with its change), and per
+        # waiting chat creation the changes sent before it. Waits only point at earlier frames, and a
+        # settings change waits for nothing but its own lane, so no two can wait for each other.
+        self.settings: dict[int, asyncio.Future] = {}
+        self.creates_after: dict[int, tuple[asyncio.Future, ...]] = {}
         # Server monotonic receipt stamps ``(received_at, seq)`` for queued cross-lane-ordered frames,
         # keyed by id(req) so the wire dict is never mutated and bare object() transports stay untouched.
         self._received_at: dict[int, tuple[float, int] | float] = {}
@@ -731,14 +756,40 @@ class _WSDispatchLanes:
                 method = req.get("method")
                 if self._concurrent_read(req, method) and self._runs_beside(req, method):
                     await self._read_after_lane(req)
-                else:
+                elif await self._settings_saved(req):
                     await self.dispatch_one(req)
                 frames.popleft()
                 self.held_room.release()
+                if (change := self.settings.pop(id(req), None)) is not None:
+                    change.set_result(None)
         except _SendFailed:
             self._fail()
         finally:
             del self.lanes[key]  # no await since the last pop: a later frame starts a new lane
+
+    def _order_settings(self, req: Any, method: Any, frames: collections.deque | None) -> None:
+        """*req* joins a lane now: note which settings changes a chat creation waits for, and a settings
+        change itself. One queued behind a manual compress never holds New chat: that takes minutes."""
+        if self.authority_connection is None:
+            return
+        if method in _WS_CHAT_CREATES and self.settings:
+            self.creates_after[id(req)] = tuple(self.settings.values())
+        if _changes_settings(req) and not (frames and _starts_compress(frames[0])):
+            self.settings[id(req)] = asyncio.get_running_loop().create_future()
+
+    async def _settings_saved(self, req: Any) -> bool:
+        """Wait for the settings changes *req* must follow. False when the socket ended first: the frame is
+        dropped, since a chat created now would keep the old defaults, also for a retry of the request."""
+        changes = self.creates_after.pop(id(req), None)
+        if changes is None:
+            return True
+        waits = {asyncio.ensure_future(asyncio.wait(changes)), asyncio.ensure_future(self.client_gone.wait())}
+        try:
+            await asyncio.wait({*waits, self.send_failed}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+        return all(change.done() for change in changes)
 
     async def _read_after_lane(self, req: Any) -> None:
         """A read whose earlier writes are done: it leaves its lane, so nothing behind it waits. Its
@@ -765,6 +816,8 @@ class _WSDispatchLanes:
             # A retry of one create follows the first; two different chats never wait for each other.
             request_id = params.get("request_id")
             return ("create", request_id) if isinstance(request_id, str) else ("create", object())
+        if method == "onboarding.start":
+            return ("create", object()) if self.settings else None
         if method in _WS_TOPIC_LANES and (chat is None or method == "inbox.read"):
             return ("topic", _WS_TOPIC_LANES[method])
         if chat is None:
@@ -785,6 +838,7 @@ class _WSDispatchLanes:
         if key is None:
             self.held_room.release()
             return False
+        self._order_settings(req, method, self.lanes.get(key))
         if key in self.lanes:
             self.lanes[key].append(req)
             return True
@@ -792,6 +846,8 @@ class _WSDispatchLanes:
         lane = asyncio.create_task(self._dispatch_lane(key))
         self.held_lanes.add(lane)
         lane.add_done_callback(self.held_lanes.discard)
+        if id(req) in self.creates_after:  # it only waits: nothing behind it has work to compete with
+            return True
         await asyncio.wait({lane, self.send_failed}, timeout=_WS_LANE_HEAD_START_S, return_when=asyncio.FIRST_COMPLETED)
         return True
 

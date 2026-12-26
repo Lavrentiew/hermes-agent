@@ -407,3 +407,49 @@ async def test_quick_requests_of_many_chats_still_run_one_at_a_time(rig, owner, 
     sock.inbound.put_nowait(None)
     await asyncio.wait_for(task, 30)
     assert [entry for entry in log if entry != "teardown"] == list(range(12)) and max(peak) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    rpc("change", "config.set", session_id="live", key="reasoning", value="high", scope="global"),
+    rpc("change", "slash.exec", session_id="live", command="/personality pirate"),
+], ids=["config.set", "slash.exec"])
+async def test_a_new_chat_waits_for_the_settings_changes_sent_before_it(rig, owner, change):
+    """New chat starts with the defaults the user already changed, also when the change is queued behind a
+    slow command of its chat. A create sent before the change and a Send in another chat do not wait."""
+    sock, gates, log = rig
+    gates["shell.exec"] = shell = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    try:
+        for frame in (rpc("shell", "shell.exec", session_id="live"), rpc("before", "session.create", request_id="r0"),
+                      change, rpc("after", "session.create", request_id="r1"),
+                      rpc("send", "prompt.submit", session_id="other")):
+            sock.inbound.put_nowait(frame)
+        assert await settle(lambda: {"before", "send"} <= answered(sock)), log
+        assert not {"start:change", "start:after"} & set(log), log
+        shell.set()
+        assert await settle(lambda: "after" in answered(sock)), log
+        assert log.index("done:change") < log.index("start:after")
+    finally:
+        shell.set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 30)
+
+
+@pytest.mark.asyncio
+async def test_a_new_chat_still_waiting_for_a_setting_is_dropped_with_its_socket(rig, owner, lanes):
+    """The wait ends with the client: the change it sent is still saved, but no chat is created for nobody
+    with the old defaults, and teardown does not hang."""
+    sock, gates, log = rig
+    gates["shell.exec"] = shell = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    for frame in (rpc("shell", "shell.exec", session_id="live"),
+                  rpc("change", "config.set", session_id="live", key="reasoning"),
+                  rpc("new", "session.create", request_id="r1"), rpc("send", "prompt.submit", session_id="other")):
+        sock.inbound.put_nowait(frame)
+    assert await settle(lambda: "send" in answered(sock)), log
+    sock.inbound.put_nowait(None)
+    assert await settle(lanes[0].client_gone.is_set)
+    shell.set()
+    await asyncio.wait_for(task, 30)
+    assert "done:change" in log and "start:new" not in log, log

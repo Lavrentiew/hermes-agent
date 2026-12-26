@@ -262,14 +262,11 @@ def test_every_rotation_in_one_turn_is_marked_on_that_turn(relay, tmp_path, monk
     assert all(mark["data"]["split_status"] == "rotated_committed" for mark in marks)
 
 
-def test_a_post_turn_micro_compaction_in_a_rotated_child_is_marked_on_the_turn(relay, tmp_path, monkeypatch):
-    """A rotating commit moves the agent to a child session with no Relay scope. The micro-compaction pass the
-    finalizer then runs in that child, before the turn ends, must be marked on the live turn like the
-    rotation itself, not dropped."""
-    import logging
-
+def test_a_second_compaction_in_a_rotated_child_is_marked_on_the_turn(relay, tmp_path, monkeypatch):
+    """A rotating commit moves the agent to a child session with no Relay scope. A second compaction that
+    then runs in that child, before the turn ends, must be marked on the live turn like the rotation
+    itself, not dropped."""
     from agent.agent_runtime_helpers import note_turn_persisted, note_turn_start
-    from agent.turn_finalizer import _micro_compact_after_turn
     from persistence_assembly import open_persistence, profile_scope
     from run_agent import AIAgent
 
@@ -293,10 +290,9 @@ def test_a_post_turn_micro_compaction_in_a_rotated_child_is_marked_on_the_turn(r
                 trigger="turn_start_threshold",
             )
         child = agent.session_id
-        compressor._micro_compact_enabled = True
-        with patch.object(compressor, "_micro_summarize_one", return_value="ROLLING SUMMARY"):
-            _micro_compact_after_turn(
-                agent, compacted + _transcript(10), "done", logging.getLogger(__name__), "task",
+        with patch.object(compressor, "_generate_summary", return_value="SECOND SUMMARY"):
+            agent._compress_context(
+                [*compacted, *_transcript(10)], "sys", approx_tokens=80_000, trigger="turn_start_threshold",
             )
     finally:
         note_turn_persisted(agent)
@@ -304,5 +300,5 @@ def test_a_post_turn_micro_compaction_in_a_rotated_child_is_marked_on_the_turn(r
         agent.close()
 
     assert child != "rotating-session"
-    micro = [event for event in fake.scope.events if event["data"]["kind"] == "micro_summarize"]
-    assert [(mark["data"]["session_id"], mark["handle"]) for mark in micro] == [(child, turn.handle)]
+    in_child = [event for event in fake.scope.events if event["data"]["session_id"] == child]
+    assert in_child and {mark["handle"] for mark in in_child} == {turn.handle}

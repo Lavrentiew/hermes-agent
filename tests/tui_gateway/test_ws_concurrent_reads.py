@@ -318,3 +318,92 @@ async def test_a_write_before_the_submit_keeps_its_place(rig, owner, lanes):
     assert log.index("done:write") < log.index("start:read") and log.index("done:write") < log.index("start:submit")
     sock.inbound.put_nowait(None)
     await asyncio.wait_for(task, 30)
+
+
+def answered(sock):
+    return {frame.get("id") for frame in sock.sent}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", [
+    rpc("slow", "shell.exec", session_id="live"), rpc("slow", "slash.exec", session_id="live"),
+    rpc("slow", "reload.mcp", session_id="live"), rpc("slow", "reload.mcp"), rpc("slow", "session.save", session_id="live"),
+    rpc("slow", "session.resume", session_id="cold"), rpc("slow", "session.resume", title="notes"),
+    rpc("slow", "session.create", request_id="r0"), rpc("slow", "setup.status"), rpc("slow", "setup.runtime_check"),
+    rpc("slow", "inbox.list"), rpc("slow", "session.list"), rpc("slow", "complete.slash", session_id="live"),
+], ids=lambda frame: "-".join([frame["method"], *frame["params"]]))
+async def test_a_slow_request_holds_no_other_chat(rig, owner, monkeypatch, slow):
+    """While one request hangs, the socket's other chats still send and open, and New chat answers."""
+    sock, _gates, log = rig
+    release = asyncio.Event()
+    dispatch = ws_mod._dispatch_request
+
+    async def hold_only_slow(authority, req, method, transport):
+        if req["id"] == "slow":
+            await release.wait()
+        return await dispatch(authority, req, method, transport)
+
+    monkeypatch.setattr(ws_mod, "_dispatch_request", hold_only_slow)
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    try:
+        for frame in (slow, rpc("send", "prompt.submit", session_id="other"), rpc("new", "session.create", request_id="r1"),
+                      rpc("open", "session.resume", session_id="third"), rpc("stop", "session.interrupt", session_id="live")):
+            sock.inbound.put_nowait(frame)
+        assert await settle(lambda: {"send", "new", "open", "stop"} <= answered(sock)), log
+        assert "slow" not in answered(sock)
+    finally:
+        release.set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 30)
+    assert "slow" in answered(sock)  # the slow request still finishes and answers
+
+
+@pytest.mark.asyncio
+async def test_one_chat_keeps_arrival_order_and_a_connection_frame_holds_every_chat(rig, owner):
+    """A chat's writes, and a read sent after them, run in the order they were sent. A frame that names no
+    chat and may change what later frames do (``client.hello``) finishes before any of them starts."""
+    sock, gates, log = rig
+    gates["shell.exec"], gates["client.hello"] = shell, hello = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    try:
+        for frame in (rpc("shell", "shell.exec", session_id="live"), rpc("list", "process.list", session_id="live"),
+                      rpc("send", "prompt.submit", session_id="live"), rpc("hello", "client.hello"),
+                      rpc("other", "prompt.submit", session_id="other")):
+            sock.inbound.put_nowait(frame)
+        assert await settle(lambda: "start:hello" in log), log
+        assert [entry for entry in log if entry.startswith("start:")] == ["start:shell", "start:hello"]
+        hello.set()
+        assert await settle(lambda: "done:other" in log), log
+        assert not {"start:list", "start:send"} & set(log), log
+        shell.set()
+        assert await settle(lambda: {"done:list", "done:send"} <= set(log)), log
+        assert log.index("done:shell") < min(log.index("start:list"), log.index("start:send"))
+    finally:
+        shell.set(), hello.set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 30)
+
+
+@pytest.mark.asyncio
+async def test_quick_requests_of_many_chats_still_run_one_at_a_time(rig, owner, monkeypatch):
+    """A reconnect reopens every chat at once: only a slow request is passed, so the first one (the chat
+    on screen) is not slowed by the work of the others."""
+    sock, _gates, log = rig
+    monkeypatch.setattr(ws_mod, "_WS_LANE_HEAD_START_S", 5.0, raising=False)
+    running, peak = set(), []
+
+    async def dispatch(authority, req, method, transport):
+        running.add(req["id"])
+        peak.append(len(running))
+        await asyncio.sleep(0)
+        running.discard(req["id"])
+        log.append(req["id"])
+        return {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+
+    monkeypatch.setattr(ws_mod, "_dispatch_request", dispatch)
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    for n in range(12):
+        sock.inbound.put_nowait(rpc(n, "session.resume", session_id=f"chat-{n}"))
+    sock.inbound.put_nowait(None)
+    await asyncio.wait_for(task, 30)
+    assert [entry for entry in log if entry != "teardown"] == list(range(12)) and max(peak) == 1

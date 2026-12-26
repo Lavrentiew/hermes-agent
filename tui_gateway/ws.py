@@ -108,8 +108,8 @@ _WS_DISPATCH_QUEUE_MAX = 256
 # ``prompt.submit`` waited behind Desktop's post-create burst (live: acked 8.2 s after Send).
 # A read still leaves the serial queue only when it reaches the head, so it never overtakes a write
 # sent before it, and writes keep arrival order among themselves; only the frames AFTER a read stop
-# waiting for it. The exception is a manual compress and what queued behind it (``_hold_for_compress``):
-# reads of that chat answer from before the summary, since holding them would use up the admission below.
+# waiting for it. The exception is a manual compress and what queued behind it (``_behind_writes``):
+# reads of that chat answer from before the summary, which takes minutes.
 # ``session.control.read`` is NOT one: the legacy snapshot asks the goal manager whether a loop is
 # blocked, which clears an expired wait by saving the whole goal it loaded, and a client applies the
 # reply as the loop's state. Beside a later ``/loop pause`` it could undo the persisted pause and
@@ -125,8 +125,27 @@ _WS_CONCURRENT_READ_METHODS = frozenset({"session.context_breakdown", "session.t
 # runs in detached threads whichever lane started it.
 _WS_OWNER_READ_METHODS = frozenset({
     "subagent.list", "process.list", "config.get", "commands.catalog", "complete.path", "session.active_list",
-    "model.options",
+    "model.options", "complete.slash",
 })
+# Which later frames a request holds up once it is slow (``_WS_LANE_HEAD_START_S``), on a session-authority
+# socket (``_WSDispatchLanes._lane_key``):
+#   * a frame naming a chat waits for the earlier frames of that chat, and holds only that chat;
+#   * a request listed here depends on no chat and no other frame depends on it, so it holds only the
+#     requests of its own topic (two of them still answer in arrival order);
+#   * an opening (New chat, open by title) holds nothing: nobody can name the chat before its reply;
+#   * every other frame that names no chat (``client.hello``, ``reload.env``, a setting) may change what
+#     any later frame does: it runs alone and everything after it waits, as every frame once did.
+# Handlers of different chats already run at once across sockets (Desktop, Ink, a phone on one owner);
+# what fences two of them is in the authority (mutation lock, revision, generation), not in this order.
+_WS_TOPIC_LANES = {"setup.status": "setup.status", "setup.runtime_check": "setup.runtime_check",
+                   "session.list": "session.list", "profiles.list": "profiles.list", "plugins.list": "plugins.list",
+                   "reload.mcp": "reload.mcp",  # naming no chat: only the profile's servers, no chat's tools
+                   "inbox.list": "inbox", "inbox.read": "inbox"}  # a list never shows an earlier read as unread
+# How long a request that got a lane of its own still holds the frames after it. A quick request finishes
+# within it, so quick requests keep running one at a time in arrival order; only a slow one is passed.
+# Without it a burst runs all at once: 12 chats reopened together made the first one (the chat on
+# screen) wait for the work of all twelve.
+_WS_LANE_HEAD_START_S = 0.1
 # Running reads per socket (each holds at most one worker thread). Waiting ones sit on a semaphore.
 _WS_CONCURRENT_READ_LIMIT = 2
 # Reads admitted beyond the running ones; one more parks the reader (as the serial lane did). Sized so
@@ -566,9 +585,9 @@ class _WSDispatchLanes:
       Stop / correction never waits on the serial lane's in-flight handler;
     * concurrent reads (``_WS_CONCURRENT_READ_METHODS``): bounded tasks beside the serial lane;
     * held lanes: frames waiting for a profile's start, one task per start;
-    * compress lanes: a manual compress and the later frames of ITS session, one task per session, so
-      the summary holds no other chat and never the read admission that keeps the reader (and its
-      ``gateway.ping`` answers) moving.
+    * request lanes (``_lane_key``): one task per chat, topic or opening, each in arrival order, so a slow
+      request holds only what depends on it, never another chat's Send, New chat or chat switch. The
+      serial lane is what is left: frames that name no chat and may concern every later one.
 
     A reply that cannot be written sets ``send_failed`` (ends the reader). A reader park past
     ``_WS_READER_PARK_DEADLINE_S`` trips the watchdog, which sets the permanent ``lane_stalled`` flag
@@ -612,9 +631,9 @@ class _WSDispatchLanes:
         # client leaves, so a start that ends a moment later (before the lane resumes) cannot run them.
         self.held_waiting: dict[str, asyncio.Event] = {}
         self.held_dropped: set[str] = set()
-        # Compress lanes, by session id: the running compress first, then what must wait for it. They
-        # share the held lanes' bound and teardown (``held_room``, ``held_lanes``).
-        self.compressing: dict[str, collections.deque] = {}
+        # Request lanes by ``_lane_key``: the running frame first, then what must wait for it. They share
+        # the held lanes' bound and teardown (``held_room``, ``held_lanes``).
+        self.lanes: dict[tuple, collections.deque] = {}
         # Server monotonic receipt stamps ``(received_at, seq)`` for queued cross-lane-ordered frames,
         # keyed by id(req) so the wire dict is never mutated and bare object() transports stay untouched.
         self._received_at: dict[int, tuple[float, int] | float] = {}
@@ -691,6 +710,12 @@ class _WSDispatchLanes:
         with contextlib.suppress(asyncio.CancelledError, _SendFailed):
             task.result()
 
+    def _start_read(self, req: Any) -> None:
+        """Run *req* beside the lanes; its read admission is already taken."""
+        task = asyncio.create_task(self._dispatch_concurrent_read(req))
+        self.concurrent_reads.add(task)
+        task.add_done_callback(self._finish_concurrent_read)
+
     async def _drain(self, frames: collections.deque) -> None:
         """Dispatch one lane's frames in arrival order, those that join meanwhile included."""
         while frames:
@@ -698,37 +723,76 @@ class _WSDispatchLanes:
             frames.popleft()
             self.held_room.release()
 
-    async def _dispatch_compress(self, sid: str) -> None:
+    async def _dispatch_lane(self, key: tuple) -> None:
+        frames = self.lanes[key]
         try:
-            await self._drain(self.compressing[sid])
+            while frames:
+                req = frames[0]
+                method = req.get("method")
+                if self._concurrent_read(req, method) and self._runs_beside(req, method):
+                    await self._read_after_lane(req)
+                else:
+                    await self.dispatch_one(req)
+                frames.popleft()
+                self.held_room.release()
         except _SendFailed:
             self._fail()
         finally:
-            del self.compressing[sid]  # no await since the last pop: a later frame takes the serial lane
+            del self.lanes[key]  # no await since the last pop: a later frame starts a new lane
 
-    async def _hold_for_compress(self, req: Any, method: Any) -> bool:
-        """Start a session's compress lane, or queue *req* on the one its session has. The key is the
-        frame's ``session_id``; another id of the same conversation is fenced by the mutation itself."""
-        sid, starts = self._params(req).get("session_id"), _starts_compress(req)
-        if not isinstance(sid, str) or not sid:
-            return False
-        frames = self.compressing.get(sid)
-        if frames is None and not starts:
-            return False
-        if method in _WS_COMPRESS_OVERTAKERS and frames and len(frames) == 1 and _starts_compress(frames[0]):
+    async def _read_after_lane(self, req: Any) -> None:
+        """A read whose earlier writes are done: it leaves its lane, so nothing behind it waits. Its
+        admission was given back while it queued, or one slow chat's polls would park the reader."""
+        if not self.client_gone.is_set():
+            await self.read_admission.acquire()
+            if self.client_gone.is_set():  # nobody reads the reply, and teardown already joined the reads
+                self.read_admission.release()
+            else:
+                self._start_read(req)
+
+    def _lane_key(self, req: Any, method: Any) -> tuple | None:
+        """The lane *req* waits in (see ``_WS_TOPIC_LANES``), or None for the serial lane. The key of a chat
+        is the frame's ``session_id``; another id of the same conversation is fenced by the authority."""
+        params = self._params(req)
+        sid = params.get("session_id")
+        chat = ("chat", sid) if isinstance(sid, str) and sid else None
+        frames = self.lanes.get(chat) if chat else None
+        if self.authority_connection is None:  # legacy handlers: only a compress leaves the serial lane
+            if chat is None or (frames is None and not _starts_compress(req)):
+                return None
+            return None if self._overtakes_compress(frames, method) else chat
+        if method == "session.create":
+            # A retry of one create follows the first; two different chats never wait for each other.
+            request_id = params.get("request_id")
+            return ("create", request_id) if isinstance(request_id, str) else ("create", object())
+        if method in _WS_TOPIC_LANES and (chat is None or method == "inbox.read"):
+            return ("topic", _WS_TOPIC_LANES[method])
+        if chat is None:
+            return ("open", object()) if method == "session.resume" else None
+        return ("reopen", sid) if self._overtakes_compress(frames, method) else chat
+
+    @staticmethod
+    def _overtakes_compress(frames: collections.deque | None, method: Any) -> bool:
+        return (method in _WS_COMPRESS_OVERTAKERS and frames is not None and len(frames) == 1
+                and _starts_compress(frames[0]))
+
+    async def _queue_on_lane(self, req: Any, method: Any) -> bool:
+        """Put *req* on its lane, starting it when idle; False when it belongs on the serial lane."""
+        if self._lane_key(req, method) is None:
             return False
         await self.bounded_park(self.held_room.acquire(), "held_room.acquire")
-        frames = self.compressing.get(sid)  # read again: the lane may have drained while we waited
-        if frames is not None:
-            frames.append(req)
-            return True
-        if not starts:
+        key = self._lane_key(req, method)  # read again: a lane may have drained while we waited
+        if key is None:
             self.held_room.release()
             return False
-        self.compressing[sid] = collections.deque([req])
-        lane = asyncio.create_task(self._dispatch_compress(sid))
+        if key in self.lanes:
+            self.lanes[key].append(req)
+            return True
+        self.lanes[key] = collections.deque([req])
+        lane = asyncio.create_task(self._dispatch_lane(key))
         self.held_lanes.add(lane)
         lane.add_done_callback(self.held_lanes.discard)
+        await asyncio.wait({lane, self.send_failed}, timeout=_WS_LANE_HEAD_START_S, return_when=asyncio.FIRST_COMPLETED)
         return True
 
     async def _dispatch_after_start(self, key: str, started: asyncio.Event) -> None:
@@ -809,6 +873,13 @@ class _WSDispatchLanes:
         return (self.authority_connection is not None and method in _WS_OWNER_READ_METHODS
                 and params.get("refresh") is not True)
 
+    def _behind_writes(self, req: Any) -> bool:
+        """Earlier frames of the chat this read names are unfinished. A manual compress does not count:
+        reads of that chat answer from before the summary (``_WS_CONCURRENT_READ_METHODS``)."""
+        sid = self._params(req).get("session_id")
+        frames = self.lanes.get(("chat", sid)) if isinstance(sid, str) else None
+        return bool(frames) and not _starts_compress(frames[0])
+
     def _runs_beside(self, req: Any, method: Any) -> bool:
         """At the queue head: an owner projection runs beside the lane only for a session already live
         on this authority (or none): a cold one's first dispatch commits its compression catch-up
@@ -827,20 +898,21 @@ class _WSDispatchLanes:
         return target is not None and sid in getattr(target.authority, "sessions", {})
 
     async def _dispatch_loop(self) -> None:
-        """Dispatch controls in arrival order; bounded read-only projections run alongside them."""
+        """Take frames in arrival order: each goes to its lane, or runs here while everything after it waits."""
         while (req := await self._next_request()) is not self.stop:
             req_id = req.get("id") if isinstance(req, dict) else None
             req_method = req.get("method") if isinstance(req, dict) else None
+            laned = True
             if self._concurrent_read(req, req_method):
-                if self._runs_beside(req, req_method):
-                    task = asyncio.create_task(self._dispatch_concurrent_read(req))
-                    self.concurrent_reads.add(task)
-                    task.add_done_callback(self._finish_concurrent_read)
+                laned = self._behind_writes(req)
+                if not laned and self._runs_beside(req, req_method):
+                    self._start_read(req)
                     continue
-                # In order instead: a read for a profile still starting waits in that start's held
-                # lane like every frame naming it; a cold session's first read adopts in order.
+                # In order instead: behind its chat's earlier writes; for a profile still starting, in
+                # that start's held lane like every frame naming it; a cold session's first read adopts
+                # on the serial lane.
                 self.read_admission.release()
-            if await self._hold_for_profile_start(req) or await self._hold_for_compress(req, req_method):
+            if await self._hold_for_profile_start(req) or (laned and await self._queue_on_lane(req, req_method)):
                 continue
             self.active_serial_req = (req_id, req_method)
             try:
@@ -929,6 +1001,9 @@ class _WSDispatchLanes:
         is_control = stage == "control_pending.put"
         active_req = self.active_control_req if is_control else self.active_serial_req
         queue_depth = self.control_pending.qsize() if is_control else self.pending.qsize()
+        if active_req is None and stage == "held_room.acquire" and self.lanes:  # the oldest lane's running frame
+            frames = next(iter(self.lanes.values()))
+            active_req, queue_depth = (frames[0].get("id"), frames[0].get("method")), len(frames)
         head_id, head_method = active_req if active_req is not None else (None, None)
         _log.warning(
             "ws dispatch lane stalled peer=%s stage=%s elapsed=%.2fs queue_depth=%d "
